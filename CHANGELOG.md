@@ -4,6 +4,23 @@
 
 ---
 
+## [4.6.2] - 2026/12/07
+
+### 修复（邀请自动接受）
+
+- **房间邀请无法自动接受**：matrix-nio 解析邀请房间成员事件时以 `pop` 取出
+  `content`（`InviteMemberEvent.from_dict`），`source` 中不再含 `content`，
+  适配器按 `content.membership == "invite"` 匹配恒为假——所有经 nio（E2EE）
+  路径的邀请均不会自动加入。现转换时从事件属性回填 `content`
+- `bot_id` 未取得（whoami 失败窗口）时邀请同样无法匹配：`state_key` 匹配在
+  `bot_id` 为空时跳过（`rooms.invite` 中的房间本即本账户被邀请）
+- **Element 私聊邀请**：邀请成员事件携带 `is_direct` 时，接受后写入运行时
+  DM 房间表并回写本账户 `m.direct` account_data（此前新 DM 房间消息会被
+  误判为群聊）
+- 同步节拍快于入房完成时不再重复发起 join
+
+---
+
 ## [4.6.0] - 2026/11/06
 
 ### 新增（OneBot12 协议映射对齐）

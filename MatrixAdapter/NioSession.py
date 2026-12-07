@@ -166,12 +166,17 @@ class NioSession:
         invite_rooms: Dict[str, dict] = {}
         for room_id, invite_info in resp.rooms.invite.items():
             invite_events = []
-            # invite_state 在 nio 中即事件对象列表
             for event in invite_info.invite_state:
                 source = getattr(event, "source", None)
-                if isinstance(source, dict):
-                    source.setdefault("room_id", room_id)
-                    invite_events.append(source)
+                if not isinstance(source, dict):
+                    continue
+                event_dict = dict(source)
+                # InviteMemberEvent.from_dict 以 pop 取出 content，source 中已缺失，回填
+                content = getattr(event, "content", None)
+                if isinstance(content, dict):
+                    event_dict.setdefault("content", content)
+                event_dict.setdefault("room_id", room_id)
+                invite_events.append(event_dict)
             invite_rooms[room_id] = {"invite_state": {"events": invite_events}}
 
         return {

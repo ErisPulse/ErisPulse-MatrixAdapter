@@ -150,7 +150,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.6.1"
+__version__ = "4.6.2"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -727,6 +727,8 @@ class MatrixAdapter(BaseAdapter):
         self._nio_sessions: Dict[str, NioSession] = {}
         self._running = False
         self._message_targets: Dict[str, str] = {}
+        # 正在自动加入的邀请房间（同步节拍快于入房完成时去重）
+        self._invite_accepting: set = set()
         self._register_i18n()
         self._check_framework_version()
         self._get_logger().info(f"MatrixAdapter v{__version__} 已加载")
@@ -1375,29 +1377,87 @@ class MatrixAdapter(BaseAdapter):
 
         invite_rooms = data.get("rooms", {}).get("invite", {})
         for room_id, room_data in invite_rooms.items():
-            invite_state = room_data.get("invite_state", {}).get("events", [])
-            for event in invite_state:
-                if event.get("type") == "m.room.member":
-                    content = event.get("content", {})
-                    if (
-                        content.get("membership") == "invite"
-                        and event.get("state_key") == bot_id
-                    ):
-                        self.logger.info(i18n.t("matrix.room_invite", name=account_name, room=room_id, default="账户 {name} 收到房间邀请: {room}"))
-                        if getattr(
-                            self.accounts.get(account_name), "auto_accept_invites", True
-                        ):
-                            try:
-                                await self.call_api(
-                                    endpoint=f"/_matrix/client/v3/join/{room_id}",
-                                    method="POST",
-                                    _account_id=account_name,
-                                )
-                                self.logger.info(
-                                    i18n.t("matrix.room_joined", name=account_name, room=room_id, default="账户 {name} 已自动加入房间: {room}")
-                                )
-                            except Exception as e:
-                                self.logger.error(i18n.t("matrix.join_room_failed", error=e, default="加入房间失败: {error}"))
+            await self._handle_room_invite(account_name, bot_id, room_id, room_data)
+
+    async def _handle_room_invite(self, account_name: str, bot_id: str, room_id: str, room_data: dict):
+        """处理房间邀请：自动加入；Element 私聊邀请回写 m.direct 标记"""
+        is_direct = False
+        inviter = ""
+        matched = False
+        for event in room_data.get("invite_state", {}).get("events", []):
+            if event.get("type") != "m.room.member":
+                continue
+            content = event.get("content") or {}
+            if content.get("membership") != "invite":
+                continue
+            # rooms.invite 中的房间即本账户被邀请；bot_id 未知时不做 state_key 过滤
+            state_key = event.get("state_key")
+            if bot_id and state_key not in (None, "", bot_id):
+                continue
+            matched = True
+            is_direct = is_direct or bool(content.get("is_direct"))
+            inviter = inviter or str(event.get("sender") or "")
+        if not matched:
+            return
+
+        self.logger.info(i18n.t("matrix.room_invite", name=account_name, room=room_id, default="账户 {name} 收到房间邀请: {room}"))
+        if not getattr(self.accounts.get(account_name), "auto_accept_invites", True):
+            return
+        if room_id in self._invite_accepting:
+            return
+        self._invite_accepting.add(room_id)
+        try:
+            await self.call_api(
+                endpoint=f"/_matrix/client/v3/join/{room_id}",
+                method="POST",
+                _account_id=account_name,
+            )
+            self.logger.info(
+                i18n.t("matrix.room_joined", name=account_name, room=room_id, default="账户 {name} 已自动加入房间: {room}")
+            )
+        except Exception as e:
+            self.logger.error(i18n.t("matrix.join_room_failed", error=e, default="加入房间失败: {error}"))
+            return
+        finally:
+            self._invite_accepting.discard(room_id)
+
+        if is_direct:
+            await self._register_dm_room(account_name, bot_id, room_id, inviter)
+
+    async def _register_dm_room(self, account_name: str, bot_id: str, room_id: str, peer: str):
+        """把接受的私聊房间写入运行时 DM 表并回写本账户的 m.direct"""
+        if not peer:
+            return
+        runtime = self._get_runtime(account_name)
+        dm_rooms = runtime.setdefault("_dm_rooms", {})
+        if room_id in dm_rooms:
+            return
+        dm_rooms[room_id] = peer
+        converter = self._converters.get(account_name)
+        if converter:
+            converter.set_dm_rooms(dm_rooms)
+        if bot_id:
+            try:
+                result = await self.call_api(
+                    endpoint=f"/_matrix/client/v3/user/{bot_id}/account_data/m.direct",
+                    method="GET",
+                    _account_id=account_name,
+                )
+                content = result.get("data") if result.get("status") == "ok" else None
+                content = dict(content) if isinstance(content, dict) else {}
+                rooms = list(content.get(peer) or [])
+                if room_id not in rooms:
+                    rooms.append(room_id)
+                content[peer] = rooms
+                await self.call_api(
+                    endpoint=f"/_matrix/client/v3/user/{bot_id}/account_data/m.direct",
+                    method="PUT",
+                    _account_id=account_name,
+                    **content,
+                )
+            except Exception as e:
+                self.logger.debug(f"账户 {account_name} m.direct 回写失败: {e}")
+        self.logger.info(f"账户 {account_name} 已将 {room_id} 标记为与 {peer} 的私聊")
 
     async def _download_file(self, account_name: str, url: str) -> Optional[tuple]:
         try:
