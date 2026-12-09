@@ -4,7 +4,7 @@
 会话初始化降级路径、sync/发送分支选择、加密媒体加解密往返、
 Converter 的 m.file.encrypted 解析、is_encrypted 事件标记。
 
-运行：python test/test_e2ee.py
+运行：pytest tests/test_e2ee.py 或 python tests/test_e2ee.py
 """
 
 import asyncio
@@ -155,12 +155,15 @@ def make_nio_sync_response():
 # 测试用例
 # ============================================================================
 
-async def test_version_and_dependencies():
-    check("版本为 4.3.0", __version__ == "4.3.0", __version__)
+async def check_version_and_dependencies():
+    import tomllib
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    expected = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    check("包版本与 pyproject.toml 一致", __version__ == expected, __version__)
     check("matrix-nio 可用（E2EE 依赖已安装）", NIO_AVAILABLE)
 
 
-async def test_config_fields():
+async def check_config_fields():
     acc = MatrixAccountConfig()
     check("encryption_enabled 默认关闭", acc.encryption_enabled is False)
     check("trust_all_devices 默认开启", acc.trust_all_devices is True)
@@ -168,7 +171,7 @@ async def test_config_fields():
     check("store_path 默认为空（运行时落到 data/matrix/<账户>）", acc.store_path == "")
 
 
-async def test_nio_session_convert_sync():
+async def check_nio_session_convert_sync():
     resp, fake_client = make_nio_sync_response()
     session = NioSession(
         account_name="default",
@@ -194,7 +197,7 @@ async def test_nio_session_convert_sync():
           bool(invite and invite["invite_state"]["events"][0]["type"] == "m.room.member"))
 
 
-async def test_device_id_priority():
+async def check_device_id_priority():
     adapter = make_adapter()
     account = adapter.accounts["default"]
     store_dir = tempfile.mkdtemp()
@@ -224,7 +227,7 @@ async def test_device_id_priority():
         shutil.rmtree(store_dir, ignore_errors=True)
 
 
-async def test_init_e2ee_session_degradation():
+async def check_init_e2ee_session_degradation():
     from MatrixAdapter import Core as core_mod
 
     adapter = make_adapter()
@@ -258,7 +261,7 @@ async def test_init_e2ee_session_degradation():
     shutil.rmtree(account.store_path, ignore_errors=True)
 
 
-async def test_do_sync_request_branches():
+async def check_do_sync_request_branches():
     adapter = make_adapter()
 
     # E2EE 活跃 → 走 nio
@@ -282,7 +285,7 @@ async def test_do_sync_request_branches():
     check("无会话时回退 REST 长轮询", result.get("data", {}).get("next_batch") == "rest_nb")
 
 
-async def test_send_encrypted_branch():
+async def check_send_encrypted_branch():
     adapter = make_adapter()
     fake = FakeSession(encrypted_rooms={"!enc:matrix.example.org"})
     adapter._nio_sessions["default"] = fake
@@ -306,7 +309,7 @@ async def test_send_encrypted_branch():
               content.get("body") == "secret" and content.get("msgtype") == "m.text")
 
 
-async def test_send_plaintext_branch():
+async def check_send_plaintext_branch():
     adapter = make_adapter()
     fake = FakeSession(encrypted_rooms=set())  # 房间未加密
     adapter._nio_sessions["default"] = fake
@@ -320,7 +323,7 @@ async def test_send_plaintext_branch():
     check("非加密房发送走 REST", result.get("message_id") == "$rest_evt" and not fake.send_calls)
 
 
-async def test_decrypt_media_roundtrip():
+async def check_decrypt_media_roundtrip():
     if not NIO_AVAILABLE:
         check("媒体加解密往返（跳过：nio 未安装）", True)
         return
@@ -337,7 +340,7 @@ async def test_decrypt_media_roundtrip():
     check("加密媒体加解密往返一致", decrypted == plaintext)
 
 
-async def test_converter_encrypted_file():
+async def check_converter_encrypted_file():
     converter = MatrixConverter(bot_user_id="@bot:matrix.example.org")
     jwk = {
         "v": "v2",
@@ -365,7 +368,7 @@ async def test_converter_encrypted_file():
     check("明文媒体段保持 matrix_mxc 语义", seg2["data"].get("matrix_mxc") == "mxc://x/y" and "encrypted" not in seg2["data"])
 
 
-async def test_mixin_is_encrypted():
+async def check_mixin_is_encrypted():
     from MatrixAdapter.Core import MatrixEventMixin
 
     class E(dict, MatrixEventMixin):
@@ -383,17 +386,17 @@ async def test_mixin_is_encrypted():
 
 async def main():
     for fn in [
-        test_version_and_dependencies,
-        test_config_fields,
-        test_nio_session_convert_sync,
-        test_device_id_priority,
-        test_init_e2ee_session_degradation,
-        test_do_sync_request_branches,
-        test_send_encrypted_branch,
-        test_send_plaintext_branch,
-        test_decrypt_media_roundtrip,
-        test_converter_encrypted_file,
-        test_mixin_is_encrypted,
+        check_version_and_dependencies,
+        check_config_fields,
+        check_nio_session_convert_sync,
+        check_device_id_priority,
+        check_init_e2ee_session_degradation,
+        check_do_sync_request_branches,
+        check_send_encrypted_branch,
+        check_send_plaintext_branch,
+        check_decrypt_media_roundtrip,
+        check_converter_encrypted_file,
+        check_mixin_is_encrypted,
     ]:
         print(f"\n=== {fn.__name__} ===")
         try:
@@ -412,6 +415,11 @@ async def main():
             if not ok:
                 print(f"  - {name}: {detail}")
     return 0 if passed == total else 1
+
+
+def test_e2ee_offline_suite():
+    """pytest 入口：运行全部离线 E2EE 检查，任一失败则断言失败。"""
+    assert asyncio.run(main()) == 0
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from ErisPulse.Core.i18n import i18n
+
 
 class RecordingLogger:
     LEVELS = ("debug", "info", "warning", "error")
@@ -99,7 +101,10 @@ def test_invite_auto_accepted(matrix_cls, monkeypatch):
     joins = [c for c in calls if "/join/" in c["endpoint"]]
     assert len(joins) == 1
     assert joins[0]["endpoint"] == "/_matrix/client/v3/join/!room:example.org"
-    assert any("已自动加入房间" in m for m in adapter.logger.messages("info"))
+    assert any(
+        i18n.t("matrix.room_joined", name="default", room="!room:example.org", default="账户 {name} 已自动加入房间: {room}") in m
+        for m in adapter.logger.messages("info")
+    )
 
 
 def test_invite_without_bot_id_still_matched(matrix_cls, monkeypatch):
@@ -135,7 +140,10 @@ def test_invite_skipped_when_auto_accept_disabled(matrix_cls, monkeypatch):
         )
     )
     assert not any("/join/" in c["endpoint"] for c in calls)
-    assert any("收到房间邀请" in m for m in adapter.logger.messages("info"))
+    assert any(
+        i18n.t("matrix.room_invite", name="default", room="!room:example.org", default="账户 {name} 收到房间邀请: {room}") in m
+        for m in adapter.logger.messages("info")
+    )
 
 
 def test_unmatched_room_is_silent(matrix_cls, monkeypatch):
@@ -169,7 +177,10 @@ def test_join_failure_allows_retry(matrix_cls, monkeypatch):
         )
     )
     assert adapter._invite_accepting == set()
-    assert any("加入房间失败" in m for m in adapter.logger.messages("error"))
+    assert any(
+        i18n.t("matrix.join_room_failed", error=RuntimeError("homeserver down"), default="加入房间失败: {error}") in m
+        for m in adapter.logger.messages("error")
+    )
 
 
 # ==================== Element 私聊邀请 ====================
