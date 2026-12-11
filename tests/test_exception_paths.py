@@ -4,11 +4,10 @@ import asyncio
 import logging
 import types
 
-import pytest
-
 import MatrixAdapter.Core as core
-from MatrixAdapter.Core import MatrixAdapter
+import pytest
 from MatrixAdapter.Converter import MatrixConverter
+from MatrixAdapter.Core import MatrixAdapter
 from MatrixAdapter.NioSession import NioSession
 
 
@@ -81,7 +80,7 @@ async def test_call_api_timeout_returns_error_response(monkeypatch, caplog):
     )
 
     async def timeout_get(url, **kwargs):
-        raise asyncio.TimeoutError()
+        raise TimeoutError()
 
     monkeypatch.setattr(core, "client", types.SimpleNamespace(get=timeout_get))
 
