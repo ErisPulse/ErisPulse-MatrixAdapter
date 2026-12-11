@@ -289,7 +289,7 @@ async def check_send_encrypted_branch():
     adapter = make_adapter()
     fake = FakeSession(encrypted_rooms={"!enc:matrix.example.org"})
     adapter._nio_sessions["default"] = fake
-    adapter.call_api = async_raise = None  # 占位防误用：加密路径不应触达 REST
+    adapter.call_api = None  # 占位防误用：加密路径不应触达 REST
 
     async def _should_not_call(*a, **kw):
         raise AssertionError("encrypted path must not call REST call_api")

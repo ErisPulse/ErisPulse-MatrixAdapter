@@ -65,7 +65,6 @@ class MatrixConverter(BaseConverter):
         base_event["user_nickname"] = raw_event.get("sender", "")
 
         content = raw_event.get("content", {})
-        msgtype = content.get("msgtype", "m.text")
 
         message_segments = self._parse_message_content(content, raw_event)
 
