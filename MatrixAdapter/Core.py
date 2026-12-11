@@ -316,6 +316,8 @@ register_event_mixin("matrix", MatrixEventMixin)
 class MatrixAdapter(BaseAdapter):
     """Matrix 协议适配器（多账户，Long Polling /sync）"""
 
+    min_sdk_version = "2.7.1"
+
     AccountConfigClass = MatrixAccountConfig
 
     # ---- 同步循环重连行为参数（_sync_loop / _sync_retry_delay 使用）----
