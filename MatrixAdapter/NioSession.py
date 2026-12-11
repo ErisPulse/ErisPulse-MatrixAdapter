@@ -92,8 +92,9 @@ class NioSession:
         if self._client is not None:
             try:
                 await self._client.close()
-            except Exception:
-                pass
+            except Exception as e:
+                # best-effort：连接可能已被对端关闭，close 失败不阻断置空
+                self._log("debug", f"[matrix] 账户 {self._account_name} 关闭 nio 客户端失败: {e}")
             self._client = None
 
     @property

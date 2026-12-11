@@ -2,12 +2,14 @@ import time
 import uuid
 from typing import Dict, Optional, List
 
+from ErisPulse.Core import logger as _core_logger
 from ErisPulse.Core.Bases import BaseConverter
 
 
 class MatrixConverter(BaseConverter):
     def __init__(self, bot_user_id: str = ""):
         super().__init__(platform="matrix")
+        self.logger = _core_logger.get_child("MatrixConverter", relative=False)
         self.bot_user_id = bot_user_id
         self._dm_rooms: Dict[str, str] = {}
 
@@ -269,8 +271,9 @@ class MatrixConverter(BaseConverter):
                     try:
                         latitude = float(coords[0].strip())
                         longitude = float(coords[1].strip())
-                    except ValueError:
-                        pass
+                    except ValueError as e:
+                        # 坐标非数值软降级为 0.0，保留原始 geo URI 供下游自行解析
+                        self.logger.debug(f"geo URI 坐标解析失败，回退 0.0 (uri={geo_uri!r}): {e}")
             segments.append({
                 "type": "location",
                 "data": {

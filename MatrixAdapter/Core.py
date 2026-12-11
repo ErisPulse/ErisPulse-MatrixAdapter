@@ -151,7 +151,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.6.5"
+__version__ = "4.6.6"
 
 # OneBot12 标准动作名：适配器未实现标准文件资源登记/分片接口（调用时返回 retcode=10002）
 UNSUPPORTED_STANDARD_ACTIONS = frozenset(
@@ -783,8 +783,9 @@ class MatrixAdapter(BaseAdapter):
                     "（BaseConverter / Api DSL / spawn_background 等特性），"
                     "部分功能可能不可用，建议升级框架"
                 )
-        except Exception:
-            pass
+        except Exception as e:
+            # 版本比较失败不阻断加载，仅放弃过低版本提示
+            self._get_logger().debug(f"框架版本比较失败，跳过版本提示: {e}")
 
     def _register_i18n(self):
         """注册配置字段与日志消息的 i18n 翻译"""
@@ -808,8 +809,9 @@ class MatrixAdapter(BaseAdapter):
                 "matrix.group.behavior": "Behavior",
                 "matrix.group.encryption": "End-to-End Encryption",
             }, domain="matrix")
-        except Exception:
-            pass
+        except Exception as e:
+            # 旧框架无 register_config_i18n API：配置面板文案回退默认文本
+            self._get_logger().debug(f"注册配置字段 i18n 失败（回退默认文案）: {e}")
 
         zh_CN = {
             "matrix.old_config_detected": "检测到旧格式单账户配置，建议迁移到 Matrix_Adapter.accounts.default",
@@ -916,8 +918,9 @@ class MatrixAdapter(BaseAdapter):
         try:
             i18n.register("zh-CN", zh_CN, domain="matrix")
             i18n.register("en", en, domain="matrix")
-        except Exception:
-            pass
+        except Exception as e:
+            # i18n 注册失败时日志回退 default 文本
+            self._get_logger().debug(f"注册 matrix 日志 i18n 失败（回退默认文案）: {e}")
 
     def _get_config_key(self) -> str:
         return "Matrix_Adapter"
@@ -1007,8 +1010,9 @@ class MatrixAdapter(BaseAdapter):
                 import json as _json
 
                 return (_json.loads(device_file.read_text("utf-8")) or {}).get("device_id", "")
-        except Exception:
-            pass
+        except Exception as e:
+            # device.json 缺失/损坏软降级为空 device_id（后续 /whoami 或手动配置补齐）
+            self.logger.debug(f"账户 {account_name} 读取持久化 device_id 失败（按空处理）: {e}")
         return ""
 
     def _persist_device_id(self, account_name: str, account: MatrixAccountConfig, device_id: str):
@@ -1130,8 +1134,9 @@ class MatrixAdapter(BaseAdapter):
                         converter.bot_user_id = bot_id
                     self.logger.info(i18n.t("matrix.authenticated", name=account_name, bot_id=bot_id, default="账户 {name} Matrix 已认证: {bot_id}"))
                     return
-            except Exception:
-                pass
+                self.logger.warning(f"账户 {account_name} access_token 校验未通过（whoami 返回非 ok），尝试其余登录方式")
+            except Exception as e:
+                self.logger.warning(f"账户 {account_name} access_token 校验异常，尝试其余登录方式: {e}")
 
         if account.user_id and account.password:
             try:
@@ -1342,8 +1347,9 @@ class MatrixAdapter(BaseAdapter):
         if bot_id:
             try:
                 await self.emit_meta("disconnect", bot_id)
-            except Exception:
-                pass
+            except Exception as e:
+                # best-effort：disconnect 元事件发射失败不阻断同步退出清理
+                self.logger.debug(f"账户 {account_name} 同步退出时发射 disconnect 元事件失败: {e}")
         # 停止该账户的心跳任务
         task = self._heartbeat_meta_tasks.pop(account_name, None)
         if task and not task.done():
@@ -1830,7 +1836,9 @@ class MatrixAdapter(BaseAdapter):
 
             try:
                 raw_response = await resp.json()
-            except Exception:
+            except Exception as e:
+                # 响应体非 JSON 软降级为空 dict，按 HTTP 状态判定成败；响应体可能含敏感头回显，不写入日志
+                self.logger.debug(f"账户 {account_name} 响应非 JSON（按空体处理, endpoint={endpoint}）: {e}")
                 raw_response = {}
 
             success = 200 <= resp.status < 300
@@ -1900,7 +1908,8 @@ class MatrixAdapter(BaseAdapter):
                 runtime = self._get_runtime(account_name)
                 await self.emit_meta("heartbeat", runtime.get("bot_id", ""))
         except asyncio.CancelledError:
-            pass
+            # shutdown/同步退出取消心跳任务属正常停止路径
+            self.logger.debug(f"账户 {account_name} 心跳元事件任务已取消")
 
     # ==================== Api DSL ====================
 
@@ -2130,8 +2139,9 @@ class MatrixAdapter(BaseAdapter):
             if bot_id:
                 try:
                     await self.emit_meta("disconnect", bot_id)
-                except Exception:
-                    pass
+                except Exception as e:
+                    # best-effort：disconnect 元事件发射失败不阻断其余账户清理
+                    self.logger.debug(f"账户 {account_name} 关闭时发射 disconnect 元事件失败: {e}")
 
         for task in self._heartbeat_meta_tasks.values():
             if not task.done():
@@ -2155,6 +2165,7 @@ class MatrixAdapter(BaseAdapter):
         self._account_runtime.clear()
         try:
             unregister_platform_event_methods("matrix")
-        except Exception:
-            pass
+        except Exception as e:
+            # best-effort：旧框架无注销 API 或已注销时跳过
+            self.logger.debug(f"注销 matrix 平台事件扩展方法失败: {e}")
         self.logger.info(i18n.t("matrix.adapter_shutdown", default="Matrix 适配器已关闭"))
