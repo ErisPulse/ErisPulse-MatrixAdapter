@@ -3,6 +3,7 @@ import base64
 import html as _html
 import mimetypes
 import os
+import random
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -150,7 +151,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.6.4"
+__version__ = "4.6.5"
 
 # OneBot12 标准动作名：适配器未实现标准文件资源登记/分片接口（调用时返回 retcode=10002）
 UNSUPPORTED_STANDARD_ACTIONS = frozenset(
@@ -316,6 +317,15 @@ class MatrixAdapter(BaseAdapter):
     """Matrix 协议适配器（多账户，Long Polling /sync）"""
 
     AccountConfigClass = MatrixAccountConfig
+
+    # ---- 同步循环重连行为参数（_sync_loop / _sync_retry_delay 使用）----
+    # 退避序列 base*2^(n-1)（含 ±JITTER 比例抖动），封顶 MAX_DELAY；
+    # 连续失败达 MAX_FAILURES 后每次等待 COOLDOWN 秒再试探，不永久停止
+    SYNC_BASE_DELAY = 5.0
+    SYNC_MAX_DELAY = 60.0
+    SYNC_JITTER = 0.2
+    SYNC_MAX_FAILURES = 5
+    SYNC_COOLDOWN = 300.0
 
     # ---- Send 类 ----
     class Send(BaseAdapter.Send):
@@ -811,14 +821,13 @@ class MatrixAdapter(BaseAdapter):
             "matrix.login_success": "账户 {name} Matrix 登录成功: {bot_id}",
             "matrix.login_failed": "登录失败: {message}",
             "matrix.login_error": "账户 {name} Matrix 登录失败: {error}",
-            "matrix.initial_sync_failed_nologin": "账户 {name} 初始同步失败且无法重新登录，停止同步",
-            "matrix.initial_sync_still_failed": "账户 {name} 重新登录后初始同步仍失败，停止同步",
+            "matrix.initial_sync_retry": "账户 {name} 初始同步失败（第 {count} 次），{delay} 秒后重试",
             "matrix.auth_failed": "账户 {name} 认证失败 ({count}/{max}): {message}",
             "matrix.relogin_success": "账户 {name} 重新登录成功，继续同步",
             "matrix.sync_failed": "账户 {name} 同步失败 ({count}/{max}): {message}",
-            "matrix.max_failures_stop": "账户 {name} 连续 {max} 次失败，停止同步循环",
+            "matrix.max_failures_cooldown": "账户 {name} 连续 {max} 次失败，冷却 {cooldown} 秒后继续试探",
             "matrix.sync_loop_error": "账户 {name} 同步循环异常: {error}",
-            "matrix.max_exceptions_stop": "账户 {name} 连续 {max} 次异常，停止同步循环",
+            "matrix.max_exceptions_cooldown": "账户 {name} 连续 {max} 次异常，冷却 {cooldown} 秒后继续试探",
             "matrix.relogin_attempt": "账户 {name} 尝试重新登录...",
             "matrix.relogin_done": "账户 {name} 重新登录成功",
             "matrix.relogin_failed": "账户 {name} 重新登录失败: {error}",
@@ -863,14 +872,13 @@ class MatrixAdapter(BaseAdapter):
             "matrix.login_success": "Account {name} Matrix login success: {bot_id}",
             "matrix.login_failed": "Login failed: {message}",
             "matrix.login_error": "Account {name} Matrix login failed: {error}",
-            "matrix.initial_sync_failed_nologin": "Account {name} initial sync failed and re-login not possible, stopping sync",
-            "matrix.initial_sync_still_failed": "Account {name} initial sync still failing after re-login, stopping sync",
+            "matrix.initial_sync_retry": "Account {name} initial sync failed (attempt {count}), retrying in {delay}s",
             "matrix.auth_failed": "Account {name} auth failed ({count}/{max}): {message}",
             "matrix.relogin_success": "Account {name} re-login success, resuming sync",
             "matrix.sync_failed": "Account {name} sync failed ({count}/{max}): {message}",
-            "matrix.max_failures_stop": "Account {name} failed {max} consecutive times, stopping sync loop",
+            "matrix.max_failures_cooldown": "Account {name} failed {max} consecutive times, cooling down {cooldown}s before probing again",
             "matrix.sync_loop_error": "Account {name} sync loop error: {error}",
-            "matrix.max_exceptions_stop": "Account {name} {max} consecutive exceptions, stopping sync loop",
+            "matrix.max_exceptions_cooldown": "Account {name} {max} consecutive exceptions, cooling down {cooldown}s before probing again",
             "matrix.relogin_attempt": "Account {name} attempting re-login...",
             "matrix.relogin_done": "Account {name} re-login success",
             "matrix.relogin_failed": "Account {name} re-login failed: {error}",
@@ -1185,24 +1193,51 @@ class MatrixAdapter(BaseAdapter):
             _account_id=account_name,
         )
 
-    async def _sync_loop(self, account_name: str):
-        account = self.accounts.get(account_name)
-        max_failures = 5
+    def _sync_retry_delay(self, failures: int) -> float:
+        """
+        计算第 failures 次连续失败后的同步重试等待秒数
 
-        # 初始同步——如果认证失败，尝试重新登录后重试
-        if not await self._initial_sync(account_name):
-            if not await self._try_relogin(account_name, account):
-                self.logger.error(
-                    i18n.t("matrix.initial_sync_failed_nologin", name=account_name, default="账户 {name} 初始同步失败且无法重新登录，停止同步")
-                )
-                await self._on_sync_loop_exit(account_name)
-                return
-            if not await self._initial_sync(account_name):
-                self.logger.error(
-                    i18n.t("matrix.initial_sync_still_failed", name=account_name, default="账户 {name} 重新登录后初始同步仍失败，停止同步")
-                )
-                await self._on_sync_loop_exit(account_name)
-                return
+        退避序列为 SYNC_BASE_DELAY * 2^(failures-1)，封顶 SYNC_MAX_DELAY，
+        叠加 ±SYNC_JITTER 比例抖动；failures >= SYNC_MAX_FAILURES 时固定
+        返回 SYNC_COOLDOWN（冷却后继续试探，不永久停止）。
+
+        :param failures: int 连续失败次数（>= 1）
+        :return: float 等待秒数
+        """
+        if failures >= self.SYNC_MAX_FAILURES:
+            return self.SYNC_COOLDOWN
+        base = min(self.SYNC_BASE_DELAY * (2 ** (failures - 1)), self.SYNC_MAX_DELAY)
+        return base * (1.0 + random.uniform(-self.SYNC_JITTER, self.SYNC_JITTER))
+
+    async def _sync_loop(self, account_name: str):
+        """
+        账户 /sync 长轮询循环
+
+        初始同步失败按退避序列重试（含重新登录），不永久退出；
+        运行期连续失败达 SYNC_MAX_FAILURES 后进入 SYNC_COOLDOWN 冷却再试探，
+        成功同步后失败计数清零。_running 为 False 或任务取消时退出。
+
+        :param account_name: str 账户名
+        :return: [None] 无返回值
+        """
+        account = self.accounts.get(account_name)
+        max_failures = self.SYNC_MAX_FAILURES
+
+        # 初始同步——失败时尝试重新登录，仍失败则退避后重试（不永久停止）
+        initial_failures = 0
+        while self._running:
+            if await self._initial_sync(account_name):
+                break
+            if await self._try_relogin(account_name, account) and await self._initial_sync(account_name):
+                break
+            initial_failures += 1
+            delay = self._sync_retry_delay(initial_failures)
+            self.logger.error(
+                i18n.t("matrix.initial_sync_retry", name=account_name, count=initial_failures, delay=round(delay, 1), default="账户 {name} 初始同步失败（第 {count} 次），{delay} 秒后重试")
+            )
+            await asyncio.sleep(delay)
+        if not self._running:
+            return
 
         await self._discover_dm_rooms(account_name)
 
@@ -1239,15 +1274,12 @@ class MatrixAdapter(BaseAdapter):
                             i18n.t("matrix.sync_failed", name=account_name, count=consecutive_failures, max=max_failures, message=message, default="账户 {name} 同步失败 ({count}/{max}): {message}")
                         )
 
-                    if consecutive_failures >= max_failures:
+                    if consecutive_failures == max_failures:
                         self.logger.error(
-                            i18n.t("matrix.max_failures_stop", name=account_name, max=max_failures, default="账户 {name} 连续 {max} 次失败，停止同步循环")
+                            i18n.t("matrix.max_failures_cooldown", name=account_name, max=max_failures, cooldown=self.SYNC_COOLDOWN, default="账户 {name} 连续 {max} 次失败，冷却 {cooldown} 秒后继续试探")
                         )
-                        break
 
-                    # 指数退避: 5, 10, 20, 40, 60
-                    backoff = min(5 * (2 ** (consecutive_failures - 1)), 60)
-                    await asyncio.sleep(backoff)
+                    await asyncio.sleep(self._sync_retry_delay(consecutive_failures))
                     continue
 
                 # 成功——重置计数器
@@ -1264,12 +1296,11 @@ class MatrixAdapter(BaseAdapter):
             except Exception as e:
                 self.logger.error(i18n.t("matrix.sync_loop_error", name=account_name, error=e, default="账户 {name} 同步循环异常: {error}"))
                 consecutive_failures += 1
-                if consecutive_failures >= max_failures:
+                if consecutive_failures == max_failures:
                     self.logger.error(
-                        i18n.t("matrix.max_exceptions_stop", name=account_name, max=max_failures, default="账户 {name} 连续 {max} 次异常，停止同步循环")
+                        i18n.t("matrix.max_exceptions_cooldown", name=account_name, max=max_failures, cooldown=self.SYNC_COOLDOWN, default="账户 {name} 连续 {max} 次异常，冷却 {cooldown} 秒后继续试探")
                     )
-                    break
-                await asyncio.sleep(min(5 * consecutive_failures, 30))
+                await asyncio.sleep(self._sync_retry_delay(consecutive_failures))
 
         await self._on_sync_loop_exit(account_name)
 
