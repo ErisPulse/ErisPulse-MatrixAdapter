@@ -151,7 +151,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.6.6"
+__version__ = "4.6.7"
 
 # OneBot12 标准动作名：适配器未实现标准文件资源登记/分片接口（调用时返回 retcode=10002）
 UNSUPPORTED_STANDARD_ACTIONS = frozenset(
