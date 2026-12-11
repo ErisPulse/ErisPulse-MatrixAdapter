@@ -150,13 +150,11 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.6.3"
+__version__ = "4.6.4"
 
 # OneBot12 标准动作名：适配器未实现标准文件资源登记/分片接口（调用时返回 retcode=10002）
 UNSUPPORTED_STANDARD_ACTIONS = frozenset(
     {
-        "upload_file",
-        "get_file",
         "upload_file_fragmented",
         "upload_file_fragmented_prepare",
         "upload_file_fragmented_transfer",
@@ -1497,8 +1495,21 @@ class MatrixAdapter(BaseAdapter):
         file: bytes,
         media_type: str,
         content_type: str = None,
-    ) -> Optional[str]:
-        account = self.accounts.get(account_name)
+        return_raw: bool = False,
+        account=None,
+    ) -> Optional[str] | dict:
+        """上传媒体到内容仓库
+
+        :param account_name: 账户名
+        :param file: 文件内容
+        :param media_type: 语义类型（image/voice/video/file）
+        :param content_type: MIME 类型（缺省按 media_type 兜底）
+        :param return_raw: True 时返回内容仓库原始 JSON 响应
+        :param account: 账户配置实例（缺省按账户名从配置读取）
+        :return: mxc content_uri；return_raw=True 时为原始响应；失败 None
+        """
+        if account is None:
+            account = self.accounts.get(account_name)
         if not account:
             self.logger.error(i18n.t("matrix.account_not_found", name=account_name, default="账户 {name} 不存在，无法上传媒体"))
             return None
@@ -1526,22 +1537,223 @@ class MatrixAdapter(BaseAdapter):
             resp = await client.post(url, data=file, headers=headers, timeout=300)
             data = await resp.json()
             if resp.status == 200:
+                if return_raw:
+                    return data
                 return data.get("content_uri", "")
             else:
                 self.logger.error(i18n.t("matrix.upload_failed", name=account_name, data=data, default="账户 {name} 上传媒体失败: {data}"))
+                if return_raw:
+                    return data
                 return None
         except Exception as e:
             self.logger.error(i18n.t("matrix.upload_error", name=account_name, error=e, default="账户 {name} 上传媒体异常: {error}"))
             return None
 
+    @staticmethod
+    def _infer_media_type(name: str, explicit: Optional[str]) -> str:
+        """判定媒体语义类型：显式 media_type 优先，否则按扩展名推断，缺省 file"""
+        if explicit:
+            value = str(explicit).lower()
+            if value in ("image", "voice", "video", "file", "audio"):
+                return value
+        ext = os.path.splitext(str(name or ""))[1].lower()
+        if ext in (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"):
+            return "image"
+        if ext in (".ogg", ".mp3", ".wav", ".m4a", ".flac"):
+            return "voice"
+        if ext in (".mp4", ".mov", ".avi", ".mkv"):
+            return "video"
+        return "file"
+
+    async def _handle_upload_file(
+        self, account_name: str, params: Dict, echo: Optional[str]
+    ) -> dict:
+        """标准 upload_file：上传到 Matrix 内容仓库，返回 mxc content_uri 作为 file_id
+
+        :param account_name: 账户名
+        :param params: 动作参数（type/name/url/path/data/media_type/headers）
+        :param echo: 回显字段
+        :return: 标准响应，成功时 data.file_id 为 mxc URI
+        """
+        account_name, account = self._resolve_account(account_name)
+        source_type = str(params.get("type") or "")
+        name = str(params.get("name") or "")
+        content_type: Optional[str] = None
+        file_bytes: Optional[bytes] = None
+        url = params.get("url")
+        path = params.get("path")
+        data = params.get("data")
+        if source_type == "data" and isinstance(data, (bytes, bytearray)):
+            file_bytes = bytes(data)
+        elif source_type == "path" and path:
+            ref = str(path)
+            if ref.startswith("file://"):
+                ref = url2pathname(str(urlparse(ref).path))
+            try:
+                with open(ref, "rb") as f:
+                    file_bytes = f.read()
+            except OSError as e:
+                self.logger.error(f"读取上传文件失败: {e}")
+        elif source_type == "url" and url:
+            downloaded = await self._download_file(account_name, str(url))
+            if downloaded is not None:
+                file_bytes, content_type = downloaded
+        else:
+            return self._file_action_response(
+                self.make_error(
+                    retcode=10003,
+                    message=f"upload_file 参数错误: type={source_type!r} 缺少对应来源",
+                ),
+                echo,
+            )
+        if not file_bytes:
+            return self._file_action_response(
+                self.make_error(retcode=10003, message="upload_file 无法读取文件内容"),
+                echo,
+            )
+
+        if not name:
+            name = os.path.basename(str(path or url or ""))
+        media_type = self._infer_media_type(name, params.get("media_type"))
+        content_type = content_type or params.get("content_type") or (
+            mimetypes.guess_type(name)[0] if name else None
+        )
+        raw = await self._upload_media(
+            account_name,
+            file_bytes,
+            media_type,
+            content_type,
+            return_raw=True,
+            account=account,
+        )
+        if not isinstance(raw, dict):
+            return self._file_action_response(
+                self.make_error(retcode=33000, message="上传媒体失败"), echo
+            )
+        content_uri = raw.get("content_uri", "")
+        if not content_uri:
+            error_resp = self.make_error(
+                retcode=34100,
+                message=raw.get("error", "上传媒体失败"),
+                raw=raw,
+            )
+            error_resp["matrix_raw"] = raw
+            return self._file_action_response(error_resp, echo)
+        response = self.make_response(
+            status="ok",
+            retcode=0,
+            data={"file_id": content_uri, "type": media_type},
+            message_id="",
+            message="",
+            raw=raw,
+        )
+        response["matrix_raw"] = raw
+        return self._file_action_response(response, echo)
+
+    async def _handle_get_file(
+        self, account_name: str, params: Dict, echo: Optional[str]
+    ) -> dict:
+        """标准 get_file：从 Matrix 内容仓库下载 mxc 资源
+
+        type=data 返回字节；mxc 非 HTTP，type=url 返回 10004；非 mxc file_id
+        返回 10002。
+
+        :param account_name: 账户名
+        :param params: 动作参数（file_id/type）
+        :param echo: 回显字段
+        :return: 标准响应（data.data 为字节）
+        """
+        file_id = str(params.get("file_id") or "")
+        get_type = str(params.get("type") or "url").lower()
+        if not file_id:
+            return self._file_action_response(
+                self.make_error(retcode=10003, message="get_file 缺少 file_id"), echo
+            )
+        if not file_id.startswith("mxc://"):
+            return self._file_action_response(
+                self.make_error(retcode=10002, message="Matrix 仅支持 mxc:// 资源标识"),
+                echo,
+            )
+        if get_type != "data":
+            return self._file_action_response(
+                self.make_error(
+                    retcode=10004,
+                    message="mxc 资源非 HTTP 地址，仅支持 data 获取方式",
+                ),
+                echo,
+            )
+
+        account_name, account = self._resolve_account(account_name)
+        if account is None:
+            return self._file_action_response(
+                self.make_error(retcode=10001, message=f"账户 {account_name} 不存在"),
+                echo,
+            )
+        homeserver = (account.homeserver or "https://matrix.org").rstrip("/")
+        runtime = self._get_runtime(account_name)
+        access_token = runtime.get("access_token") or account.access_token
+        server_and_id = file_id[len("mxc://"):]
+        download_url = f"{homeserver}/_matrix/media/v3/download/{server_and_id}"
+        try:
+            resp = await client.get(
+                download_url,
+                headers={"Authorization": f"Bearer {access_token}"},
+                timeout=300,
+            )
+            content_type = (resp.headers.get("Content-Type", "") or "").lower()
+            if resp.status != 200:
+                try:
+                    raw = await resp.json()
+                except Exception:
+                    raw = {}
+                error_resp = self.make_error(
+                    retcode=34100,
+                    message=raw.get("error") or f"HTTP {resp.status}",
+                    raw=raw or None,
+                )
+                if raw:
+                    error_resp["matrix_raw"] = raw
+                error_resp["http_status"] = resp.status
+                return self._file_action_response(error_resp, echo)
+            body = await resp.read()
+            response = self.make_response(
+                status="ok",
+                retcode=0,
+                data={
+                    "data": body,
+                    "name": unquote(server_and_id.rsplit("/", 1)[-1]),
+                    "content_type": content_type.split(";")[0].strip(),
+                },
+                message_id="",
+                message="",
+                raw=None,
+            )
+            response["http_status"] = resp.status
+            return self._file_action_response(response, echo)
+        except Exception as e:
+            self.logger.error(
+                i18n.t("matrix.download_error", name=account_name, error=e, default="账户 {name} 下载文件异常: {error}")
+            )
+            return self._file_action_response(
+                self.make_error(retcode=33000, message=f"下载 mxc 资源失败: {e}"), echo
+            )
+
+    def _file_action_response(self, response: dict, echo: Optional[str]) -> dict:
+        """为文件动作响应补充 echo 字段"""
+        if echo:
+            response["echo"] = echo
+        return response
+
     async def call_api(
         self, endpoint: str, method: str = "POST", _account_id: str = None, **params
     ):
         """
-        调用 Matrix Client-Server API（标准文件动作前置拦截 + 原始端点透传）
+        调用 Matrix Client-Server API（标准文件动作路由 + 原始端点透传）
 
-        不支持的标准动作返回 retcode=10002；Matrix 真实失败透传
-        retcode=34100（原始响应保留在 matrix_raw）。
+        标准动作 `upload_file` 上传到内容仓库并返回 mxc URI 作为 file_id；
+        `get_file` 下载 mxc 资源字节（非 HTTP 地址，`type=url` 返回 10004）。
+        分片动作返回 retcode=10002；Matrix 真实失败透传 retcode=34100
+        （原始响应保留在 matrix_raw）。
 
         :param endpoint: Client-Server API 路径（如 /_matrix/client/v3/...）或标准动作名
         :param method: HTTP 方法（GET/PUT/POST）
@@ -1552,6 +1764,14 @@ class MatrixAdapter(BaseAdapter):
         """
         # 标准字段 account_id 与旧名 _account_id 双兼容（ApiDSL.Using 传标准名）
         account_id = params.pop("account_id", None) or _account_id
+        if endpoint == "upload_file":
+            account_name, _ = self._resolve_account(account_id)
+            echo = params.pop("echo", None)
+            return await self._handle_upload_file(account_name, params, echo)
+        if endpoint == "get_file":
+            account_name, _ = self._resolve_account(account_id)
+            echo = params.pop("echo", None)
+            return await self._handle_get_file(account_name, params, echo)
         if endpoint in UNSUPPORTED_STANDARD_ACTIONS:
             return self.make_error(
                 retcode=10002,

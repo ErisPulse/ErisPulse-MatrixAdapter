@@ -4,6 +4,12 @@
 
 ---
 
+## [4.6.4] - 2026/12/11
+
+### 变更
+
+- `upload_file` 经内容仓库上传并返回 `mxc://` content_uri 作为 `file_id`；`get_file` 经 `media/v3/download` 下载字节（mxc 非 HTTP，`type=url` 返回 `10004`）。分片动作仍返回 `10002`。
+
 ## [4.6.3] - 2026/12/11
 
 ### 变更
