@@ -4,6 +4,35 @@
 
 ---
 
+## [4.7.0] - 2026-12-21
+
+### 新增
+
+- **`Send.Recall(message_id, reason="")` / `Send.Edit(message_id, text, content_type="text")`**：
+  撤回走 `PUT /_matrix/client/v3/rooms/{roomId}/redact/{eventId}/{txnId}`（请求体可携带
+  `reason`）；编辑按事件替换规范发送 `m.replace` 关系事件（`m.new_content` + 顶层
+  `* ` 回退体，`content_type` 支持 `text`/`notice`/`emote`），加密房间经 nio 加密发送
+  且 `m.relates_to` 置于明文层
+- **`Api.delete_message(message_id, reason="")`**：可选撤回原因；`call_api("delete_message", ...)`
+  路由到标准撤回动作（此前会落到无效 URL）
+- **出站消息登记**：明文与 E2EE 发送成功（含位置拆分事件）后登记 `event_id → room_id`，
+  `delete_message` / `Recall` / `Edit` 可作用于 bot 自身发出的消息；`Recall` / `Edit`
+  优先使用 `To()` 房间，无法解析时回退登记表
+- **平台扩展字段 `matrix_redaction_reason`**：`matrix_redaction` 通知携带
+  `m.room.redaction` 的 `reason`（被撤回原事件的 `redacted_because` 同样带出）
+
+### 修复
+
+- **房间版本 11+ 撤回事件丢失**：`m.room.redaction` 的 `redacts` 兼容顶层（房间版本 1-10）
+  与 `content.redacts`（房间版本 11+）；nio 路径下被校验为 `BadEvent` 而丢弃的 v11+ 撤回事件
+  现原样透传
+- **已被撤回的原事件**：同步返回的脱敏原事件（`unsigned.redacted_because`）转换为
+  `matrix_redaction` 通知（`user_id` 为撤回人），不再按空内容消息处理；bot 自身发出后被
+  他人撤回的消息同样上报
+- **编辑事件按规范解析**：仅 `m.relates_to.rel_type == m.replace` 且携带 `m.new_content`
+  的事件标记 `matrix_edit`；`message` / `alt_message` / `mention` 段取自 `m.new_content`，
+  不再输出带 `* ` 前缀的回退正文
+
 ## [4.6.7] - 2026-12-11
 
 ### 新增

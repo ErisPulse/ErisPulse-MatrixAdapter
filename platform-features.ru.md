@@ -8,9 +8,9 @@ MatrixAdapter построен на [протоколе Matrix](https://spec.mat
 
 ## Информация о документе
 
-- Версия модуля: 4.6.4
+- Версия модуля: 4.7.0
 - Сопровождающий: ErisPulse
-- Обновлено: 2026-12-11
+- Обновлено: 2026-12-21
 
 ## Общие сведения
 
@@ -91,6 +91,16 @@ trust_all_devices = true        # Автодоверие непроверенн�
 
 Подробности см. в разделе [Сквозное шифрование (E2EE)](#сквозное-шифрование-e2ee) ниже и в [README адаптера](https://github.com/ErisPulse/ErisPulse-MatrixAdapter).
 
+## Отзыв / редактирование (4.7.0)
+
+Отзыв и редактирование реализованы строго по спецификациям redaction и event replacements [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/):
+
+- **Отправка отзыва**: `Send.Recall(message_id, reason="")` / `Api.delete_message(message_id, reason="")` вызывает `PUT /_matrix/client/v3/rooms/{roomId}/redact/{eventId}/{txnId}`; в теле запроса можно передать `reason` (виден участникам комнаты через событие `m.room.redaction`). Сообщения, отправленные самим ботом, и полученные события регистрируются как `event_id → room_id`; `Send.Edit` / `Send.Recall` предпочитают комнату, указанную в `To()`, и при невозможности её определить возвращаются к реестру
+- **Отправка редактирования**: `Send.Edit(message_id, text, content_type="text")` отправляет событие замены `m.room.message`: `m.relates_to.rel_type = m.replace` и полное новое содержимое в `m.new_content`, а на верхнем уровне — резервное тело с префиксом `* `; `content_type` поддерживает `text` / `notice` / `emote`; в зашифрованных комнатах отправка идёт через nio с размещением `m.relates_to` в открытом слое
+- **Получение отзыва**: `m.room.redaction` поддерживает версии комнат 1-10 (верхнеуровневое `redacts`) и 11+ (`content.redacts`); `content.reason` выводится как `matrix_redaction_reason`; события отзыва версий комнат 11+ больше не отбрасываются на пути nio
+- **Получение уже отозванных событий**: исходные события с `unsigned.redacted_because` преобразуются в уведомления `matrix_redaction` (`user_id` — автор отзыва)
+- **Получение редактирования**: помечаются `matrix_edit` только события с `m.relates_to.rel_type == m.replace` и `m.new_content`; сегменты `message` / `alt_message` / `mention` берутся из `m.new_content`, резервное тело с префиксом `* ` больше не выводится
+
 ## Выравнивание по стандарту
 
 Этот раздел описывает соответствие адаптера спецификациям стандартизации ErisPulse. Подробности см. в документах SDK «Спецификация ответа API» (`docs/zh-CN/standards/api-response.md`) и «Спецификация методов отправки» (`docs/zh-CN/standards/send-method-spec.md`).
@@ -103,14 +113,14 @@ trust_all_devices = true        # Автодоверие непроверенн�
 
 - **Сбои загрузки/скачивания медиа и таймауты запросов унифицированы в 33001** (сетевая ошибка)
 - **Сбои API платформы унифицированы в 34100** (ошибка платформы); Matrix errcode сохраняется в полях `message` и `matrix_raw`
-- **Отсутствие контекста отзыва 10003**: `delete_message` возвращает ошибку параметра, если контекст принадлежности сообщения не найден
+- **Отсутствие контекста отзыва/редактирования 10003**: `delete_message` / `Send.Recall` / `Send.Edit` возвращают ошибку параметра, если контекст принадлежности сообщения не найден
 
 | retcode | Описание |
 |---------|------|
 | 0 | Успех |
 | 10002 | Неподдерживаемое действие (например get_friend_list, в Matrix нет концепции друзей; действия фрагментированной передачи не реализованы; `get_file` принимает только идентификаторы ресурсов `mxc://`) |
 | 10004 | Неподдерживаемый способ получения (`get_file` запрашивает `url` / `path` для mxc-ресурса; mxc не HTTP-адрес) |
-| 10003 | Недопустимая цель отправки (не разрешается в комнату Matrix), отсутствие контекста отзыва |
+| 10003 | Недопустимая цель отправки (не разрешается в комнату Matrix), отсутствие контекста отзыва/редактирования |
 | 33001 | Сетевая ошибка (сбой загрузки/скачивания медиа, таймаут запроса) |
 | 34100 | Сбой API платформы (Matrix errcode в message и matrix_raw) |
 
@@ -128,7 +138,7 @@ matrix = sdk.adapter.get("matrix")
 result = await matrix.Api.get_self_info()            # /account/whoami
 result = await matrix.Api.get_group_info(room_id)    # m.room.name
 result = await matrix.Api.get_group_list()           # /joined_rooms (каждый элемент содержит group_name)
-await matrix.Api.delete_message(event_id)            # redact (реестр дополняет room_id)
+await matrix.Api.delete_message(event_id, reason="необязательная причина")  # redact (реестр дополняет room_id)
 ```
 
 `upload_file` загружает в репозиторий содержимого через `/media/v3/upload`, возвращая `mxc://` content_uri как `file_id`;
@@ -165,6 +175,8 @@ await matrix.Send.To("group", room_id).Text("Hello World!")
 - `.Notice(text: str)`: отправить notice-сообщение (тип Matrix m.notice).
 - `.Html(html: str, fallback: str = "")`: отправить сообщение формата HTML с ричтекст-содержимым (`HTML` — псевдоним канонического написания).
 - `.MergeForward(nodes, title="Объединённая история чата")`: отправить сообщение сводной пересылки (форма formatted_body blockquote; белый список срезает details/inline-стили).
+- `.Recall(message_id: str, reason: str = "")`: отозвать сообщение (Matrix redact, необязательная причина отзыва).
+- `.Edit(message_id: str, text: str, content_type: str = "text")`: отредактировать отправленное сообщение (замена события Matrix `m.replace`; `content_type` поддерживает `text`/`notice`/`emote`).
 - `.Raw_ob12(message: List[Dict], **kwargs)`: отправить сообщение формата OneBot12.
 
 ### Цепочечные методы-модификаторы (комбинируются)
@@ -299,7 +311,8 @@ await matrix.Send.To("group", room_id).Raw_ob12(ob12_msg)
 {
   "type": "notice",
   "detail_type": "matrix_redaction",
-  "matrix_redacted_event_id": "$deleted_msg_id"
+  "matrix_redacted_event_id": "$deleted_msg_id",
+  "matrix_redaction_reason": "spam"
 }
 
 # Редактирование сообщения

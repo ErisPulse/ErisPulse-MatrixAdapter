@@ -151,7 +151,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.6.7"
+__version__ = "4.7.0"
 
 # OneBot12 标准动作名：适配器未实现标准文件资源登记/分片接口（调用时返回 retcode=10002）
 UNSUPPORTED_STANDARD_ACTIONS = frozenset(
@@ -328,6 +328,9 @@ class MatrixAdapter(BaseAdapter):
     SYNC_JITTER = 0.2
     SYNC_MAX_FAILURES = 5
     SYNC_COOLDOWN = 300.0
+
+    # ---- 消息登记表（event_id → room_id，撤回 / 编辑补全房间上下文）----
+    MESSAGE_TARGETS_LIMIT = 800
 
     # ---- Send 类 ----
     class Send(BaseAdapter.Send):
@@ -657,15 +660,18 @@ class MatrixAdapter(BaseAdapter):
                     message="",
                     raw={"event_id": event_id},
                 )
+                self._adapter._register_message_target(event_id, target_room)
                 if skipped_note:
                     resp["message"] = skipped_note
                 if location_data is not None:
                     # 与文本/媒体共存的位置段：拆分为独立事件（规范 §6.3.3 顺序拆分）
-                    ok_loc, _, err_loc = await session.send_event(
+                    ok_loc, loc_event_id, err_loc = await session.send_event(
                         target_room, "m.room.message",
                         _build_location_content(location_data),
                     )
-                    if not ok_loc:
+                    if ok_loc:
+                        self._adapter._register_message_target(loc_event_id, target_room)
+                    else:
                         resp["message"] = (
                             (resp.get("message") or "") + f" [位置事件发送失败: {err_loc}]"
                         ).strip()
@@ -679,6 +685,8 @@ class MatrixAdapter(BaseAdapter):
             result = await self._adapter.call_api(
                 endpoint=endpoint, method="PUT", _account_id=account_id, **content
             )
+            if result.get("status") == "ok":
+                self._adapter._register_message_target(result.get("message_id", ""), target_room)
             if skipped_note:
                 result["message"] = ((result.get("message") or "") + " " + skipped_note).strip()
             if location_data is not None:
@@ -688,11 +696,112 @@ class MatrixAdapter(BaseAdapter):
                     method="PUT", _account_id=account_id,
                     **_build_location_content(location_data),
                 )
-                if loc_result.get("status") != "ok":
+                if loc_result.get("status") == "ok":
+                    self._adapter._register_message_target(loc_result.get("message_id", ""), target_room)
+                else:
                     result["message"] = (
                         (result.get("message") or "")
                         + f" [位置事件发送失败: {loc_result.get('message', '')}]"
                     ).strip()
+            return result
+
+        def Recall(self, message_id: str, reason: str = ""):
+            """撤回消息（Matrix redact：PUT /rooms/{roomId}/redact/{eventId}/{txnId}）
+
+            :param message_id: 要撤回的消息 event_id
+            :param reason: 撤回原因（可选，随 m.room.redaction 事件对房间成员可见）
+            :return: asyncio.Task，await 后返回标准响应
+            """
+            return asyncio.create_task(self._do_recall(str(message_id), reason))
+
+        async def _do_recall(self, message_id: str, reason: str = "") -> dict:
+            ctx = self.send_context
+            account_id = ctx.get("account_id")
+            account_name, _ = self._adapter._resolve_account(account_id)
+            room_id = self._adapter._lookup_message_room(
+                message_id, ctx.get("target_id"), account_name
+            )
+            if not room_id:
+                return self._adapter.make_error(
+                    retcode=10003,
+                    message=f"未找到消息 {message_id} 的目标上下文，无法撤回",
+                    raw=None,
+                )
+            return await self._adapter._redact_event(
+                room_id, message_id, account_id=account_id, reason=reason
+            )
+
+        # content_type → Matrix msgtype（事件替换事件沿用编辑后的消息类型）
+        _EDIT_MSGTYPES = {
+            "text": "m.text",
+            "m.text": "m.text",
+            "notice": "m.notice",
+            "m.notice": "m.notice",
+            "emote": "m.emote",
+            "m.emote": "m.emote",
+        }
+
+        def Edit(self, message_id: str, text: str, content_type: str = "text"):
+            """编辑已发送消息（Matrix 事件替换：m.relates_to m.replace + m.new_content）
+
+            :param message_id: 原消息 event_id
+            :param text: 新的消息正文
+            :param content_type: 编辑后的消息类型（text / notice / emote，或 m.text / m.notice / m.emote）
+            :return: asyncio.Task，await 后返回标准响应（message_id 为编辑事件 event_id）
+            """
+            return asyncio.create_task(self._do_edit(str(message_id), str(text), content_type))
+
+        async def _do_edit(self, message_id: str, text: str, content_type: str = "text") -> dict:
+            ctx = self.send_context
+            account_id = ctx.get("account_id")
+            account_name, _ = self._adapter._resolve_account(account_id)
+            room_id = self._adapter._lookup_message_room(
+                message_id, ctx.get("target_id"), account_name
+            )
+            if not room_id:
+                return self._adapter.make_error(
+                    retcode=10003,
+                    message=f"未找到消息 {message_id} 的目标上下文，无法编辑",
+                    raw=None,
+                )
+            msgtype = self._EDIT_MSGTYPES.get(str(content_type or "").strip().lower(), "m.text")
+            edit_content = {
+                "msgtype": msgtype,
+                "body": f"* {text}",
+                "m.new_content": {
+                    "msgtype": msgtype,
+                    "body": text,
+                    "m.mentions": {},
+                },
+                "m.mentions": {},
+                "m.relates_to": {"rel_type": "m.replace", "event_id": message_id},
+            }
+            session = self._adapter._nio_session_for(account_name)
+            if session and session.is_room_encrypted(room_id):
+                ok, event_id, err = await session.send_event(
+                    room_id, "m.room.message", edit_content
+                )
+                if not ok:
+                    self._adapter._get_logger().error(
+                        i18n.t("matrix.e2ee_send_failed", name=account_name, error=err, default="账户 {name} 加密发送失败: {error}")
+                    )
+                    return self._adapter.make_error(retcode=34100, message=err, raw=None)
+                self._adapter._register_message_target(event_id, room_id)
+                return self._adapter.make_response(
+                    status="ok",
+                    retcode=0,
+                    data={"event_id": event_id, "message_id": event_id},
+                    message_id=event_id,
+                    message="",
+                    raw={"event_id": event_id},
+                )
+            txn_id = str(uuid.uuid4())
+            result = await self._adapter.call_api(
+                endpoint=f"/_matrix/client/v3/rooms/{room_id}/send/m.room.message/{txn_id}",
+                method="PUT", _account_id=account_id, **edit_content,
+            )
+            if result.get("status") == "ok":
+                self._adapter._register_message_target(result.get("message_id", ""), room_id)
             return result
 
         @staticmethod
@@ -927,18 +1036,67 @@ class MatrixAdapter(BaseAdapter):
     def _get_config_key(self) -> str:
         return "Matrix_Adapter"
 
-    async def _delete_message_by_id(self, message_id: str, account_id: Optional[str] = None) -> dict:
-        """按消息登记表撤回消息（Matrix redact 需要 room_id + event_id）"""
+    def _register_message_target(self, message_id: str, room_id: str):
+        """登记消息 event_id → room_id（撤回 / 编辑需要房间上下文），超上限 FIFO 淘汰
+
+        :param message_id: Matrix 消息 event_id
+        :param room_id: 消息所在房间 ID
+        """
+        message_id = str(message_id or "")
+        room_id = str(room_id or "")
+        if not message_id or not room_id:
+            return
+        self._message_targets[message_id] = room_id
+        while len(self._message_targets) > self.MESSAGE_TARGETS_LIMIT:
+            self._message_targets.pop(next(iter(self._message_targets)), None)
+
+    def _lookup_message_room(self, message_id: str, target_id, account_name: str) -> str:
+        """解析撤回 / 编辑目标房间：优先按发送目标 To() 解析，其次回退消息登记表
+
+        :param message_id: 目标消息 event_id
+        :param target_id: 发送上下文中的目标 ID（可为 None）
+        :param account_name: 发送所用账户名
+        :return: 房间 ID；无法解析返回空串
+        """
+        if target_id:
+            room_id, _ = self._resolve_target_room(target_id, account_name)
+            if room_id:
+                return room_id
+        return self._message_targets.get(str(message_id or ""), "")
+
+    async def _redact_event(
+        self, room_id: str, event_id: str, account_id: Optional[str] = None, reason: str = ""
+    ) -> dict:
+        """发送 redaction 事件（PUT /rooms/{roomId}/redact/{eventId}/{txnId}，body 可携带 reason）
+
+        :param room_id: 目标房间 ID
+        :param event_id: 要撤回的消息 event_id
+        :param account_id: 账户标识（可选）
+        :param reason: 撤回原因（可选，随 m.room.redaction 事件对房间成员可见）
+        :return: 标准响应字典
+        """
+        txn_id = uuid.uuid4().hex
+        body = {"reason": str(reason)} if reason else {}
+        return await self.call_api(
+            f"/_matrix/client/v3/rooms/{room_id}/redact/{event_id}/{txn_id}",
+            method="PUT", _account_id=account_id, **body,
+        )
+
+    async def _delete_message_by_id(
+        self, message_id: str, account_id: Optional[str] = None, reason: str = ""
+    ) -> dict:
+        """按消息登记表撤回消息（redact 端点需要 room_id + event_id）
+
+        :param message_id: 消息 event_id
+        :param account_id: 账户标识（可选）
+        :param reason: 撤回原因（可选）
+        :return: 标准响应字典（未找到房间上下文时 retcode=10003）
+        """
+        message_id = str(message_id or "")
         room_id = self._message_targets.get(message_id)
         if not room_id:
             return self.make_error(retcode=10003, message=f"未找到消息 {message_id} 的目标上下文，无法撤回")
-        import uuid as _uuid
-
-        txn_id = _uuid.uuid4().hex
-        return await self.call_api(
-            f"/_matrix/client/v3/rooms/{room_id}/redact/{message_id}/{txn_id}",
-            method="PUT", _account_id=account_id,
-        )
+        return await self._redact_event(room_id, message_id, account_id=account_id, reason=reason)
 
     def _migrate_legacy_config(self):
         """将旧版单账户扁平配置（access_token 直接在 [Matrix_Adapter] 下）迁移到 accounts 结构"""
@@ -1419,9 +1577,7 @@ class MatrixAdapter(BaseAdapter):
                         onebot_event = None
                     if onebot_event:
                         if onebot_event.get("type") == "message" and onebot_event.get("message_id"):
-                            self._message_targets[str(onebot_event["message_id"])] = str(room_id)
-                            while len(self._message_targets) > 800:
-                                self._message_targets.pop(next(iter(self._message_targets)), None)
+                            self._register_message_target(onebot_event["message_id"], room_id)
                         onebot_event.setdefault("self", {})["account_id"] = account_name
                         await self.sdk.adapter.emit(onebot_event)
                 except Exception as e:
@@ -1811,6 +1967,16 @@ class MatrixAdapter(BaseAdapter):
             account_name, _ = self._resolve_account(account_id)
             echo = params.pop("echo", None)
             return await self._handle_get_file(account_name, params, echo)
+        if endpoint == "delete_message":
+            echo = params.pop("echo", None)
+            result = await self._delete_message_by_id(
+                str(params.pop("message_id", "") or ""),
+                account_id=account_id,
+                reason=str(params.pop("reason", "") or ""),
+            )
+            if echo:
+                result["echo"] = echo
+            return result
         if endpoint in UNSUPPORTED_STANDARD_ACTIONS:
             return self.make_error(
                 retcode=10002,
@@ -1924,7 +2090,7 @@ class MatrixAdapter(BaseAdapter):
         3. get_group_info → GET /rooms/{roomId}/state/m.room.name；set_group_name → PUT 同端点
         4. get_group_list → GET /joined_rooms；get_group_member_list → GET /rooms/{roomId}/members
         5. get_group_member_info → GET /rooms/{roomId}/state/m.room.member/{userId}
-        6. delete_message → PUT /rooms/{roomId}/redact/{eventId}/{txn}（登记表补全 roomId）
+        6. delete_message → PUT /rooms/{roomId}/redact/{eventId}/{txn}（登记表补全 roomId，body 可携带 reason）
         7. leave_group → POST /rooms/{roomId}/leave；get_friend_list 不支持（10002，Matrix 无好友概念）
         {!--< /tips >!--}
         """
@@ -2056,8 +2222,16 @@ class MatrixAdapter(BaseAdapter):
                 _account_id=self._account_id,
             )
 
-        async def delete_message(self, message_id: str) -> dict:
-            return await self._adapter._delete_message_by_id(str(message_id), account_id=self._account_id)
+        async def delete_message(self, message_id: str, reason: str = "") -> dict:
+            """撤回 / 删除消息（redact 端点，登记表补全 room_id）
+
+            :param message_id: 消息 event_id
+            :param reason: 撤回原因（可选，随 m.room.redaction 事件对房间成员可见）
+            :return: 标准响应（未找到房间上下文时 retcode=10003）
+            """
+            return await self._adapter._delete_message_by_id(
+                str(message_id), account_id=self._account_id, reason=reason
+            )
 
         async def get_status(self) -> dict:
             ad = self._adapter

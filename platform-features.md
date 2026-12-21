@@ -8,9 +8,9 @@ MatrixAdapter 是基于 [Matrix协议](https://spec.matrix.org/) 构建的适配
 
 ## 文档信息
 
-- 对应模块版本: 4.6.4
+- 对应模块版本: 4.7.0
 - 维护者: ErisPulse
-- 最后更新: 2026-12-11
+- 最后更新: 2026-12-21
 
 ## 基本信息
 
@@ -91,6 +91,16 @@ trust_all_devices = true        # 自动信任未验证设备（默认；false �
 
 详细说明见下文[端到端加密（E2EE）](#端到端加密e2ee)章节与[适配器 README](https://github.com/ErisPulse/ErisPulse-MatrixAdapter)。
 
+## 撤回 / 编辑（4.7.0）
+
+撤回与编辑严格按 [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/) 的 redaction 与 event replacements 规范实现：
+
+- **发送撤回**：`Send.Recall(message_id, reason="")` / `Api.delete_message(message_id, reason="")` 调用 `PUT /_matrix/client/v3/rooms/{roomId}/redact/{eventId}/{txnId}`，请求体可携带 `reason`（随 `m.room.redaction` 事件对房间成员可见）；bot 自身发出的消息与收到的事件均登记 `event_id → room_id`，`Send.Edit` / `Send.Recall` 优先使用 `To()` 指定的房间、无法解析时回退登记表
+- **发送编辑**：`Send.Edit(message_id, text, content_type="text")` 发送 `m.room.message` 替换事件：`m.relates_to.rel_type = m.replace` 且 `m.new_content` 为完整新内容，顶层为 `* ` 前缀回退体；`content_type` 支持 `text` / `notice` / `emote`；加密房间经 nio 加密发送且 `m.relates_to` 位于明文层
+- **接收撤回**：`m.room.redaction` 兼容房间版本 1-10（顶层 `redacts`）与 11+（`content.redacts`），`content.reason` 输出为 `matrix_redaction_reason`；nio 路径下房间版本 11+ 的撤回事件不再被丢弃
+- **接收已撤回原事件**：带 `unsigned.redacted_because` 的原事件转换为 `matrix_redaction` 通知（`user_id` 为撤回人）
+- **接收编辑**：仅 `m.relates_to.rel_type == m.replace` 且携带 `m.new_content` 的事件标记 `matrix_edit`；`message` / `alt_message` / `mention` 段取自 `m.new_content`，不再输出 `* ` 前缀回退正文
+
 ## 标准化对齐
 
 本节说明适配器与 ErisPulse 标准化规范对齐的行为。规范详情参见 SDK 文档《API 响应规范》（`docs/zh-CN/standards/api-response.md`）与《发送方法规范》（`docs/zh-CN/standards/send-method-spec.md`）。
@@ -103,14 +113,14 @@ trust_all_devices = true        # 自动信任未验证设备（默认；false �
 
 - **媒体上传/下载失败与请求超时统一 33001**（网络错误）
 - **平台 API 失败统一 34100**（平台错误），Matrix errcode 保留在 `message` 与 `matrix_raw` 字段
-- **撤回上下文缺失 10003**：`delete_message` 未找到消息归属上下文时返回参数错误
+- **撤回/编辑上下文缺失 10003**：`delete_message` / `Send.Recall` / `Send.Edit` 未找到消息归属上下文时返回参数错误
 
 | retcode | 说明 |
 |---------|------|
 | 0 | 成功 |
 | 10002 | 不支持的动作（如 get_friend_list，Matrix 无好友概念；分片传输动作未实现；`get_file` 仅接受 `mxc://` 资源标识） |
 | 10004 | 不支持的获取方式（`get_file` 对 mxc 资源请求 `url` / `path`，mxc 非 HTTP 地址） |
-| 10003 | 发送目标无效（无法解析为 Matrix 房间）、撤回上下文缺失 |
+| 10003 | 发送目标无效（无法解析为 Matrix 房间）、撤回/编辑上下文缺失 |
 | 33001 | 网络错误（媒体上传/下载失败、请求超时） |
 | 34100 | 平台 API 失败（Matrix errcode 保留在 message 与 matrix_raw） |
 
@@ -128,7 +138,7 @@ matrix = sdk.adapter.get("matrix")
 result = await matrix.Api.get_self_info()            # /account/whoami
 result = await matrix.Api.get_group_info(room_id)    # m.room.name
 result = await matrix.Api.get_group_list()           # /joined_rooms（每项含 group_name）
-await matrix.Api.delete_message(event_id)            # redact（登记表补全 room_id）
+await matrix.Api.delete_message(event_id, reason="可选原因")  # redact（登记表补全 room_id）
 ```
 
 `upload_file` 经 `/media/v3/upload` 上传到内容仓库，返回 `mxc://` content_uri 作为 `file_id`；
@@ -165,6 +175,8 @@ await matrix.Send.To("group", room_id).Text("Hello World!")
 - `.Notice(text: str)`：发送通知消息（Matrix的 m.notice 类型）。
 - `.Html(html: str, fallback: str = "")`：发送HTML格式消息，支持富文本内容（`HTML` 为规范拼写别名）。
 - `.MergeForward(nodes, title="合并聊天记录")`：发送合并转发消息（formatted_body blockquote 引用块形态；白名单会剥离 details/内联样式）。
+- `.Recall(message_id: str, reason: str = "")`：撤回消息（Matrix redact，可携带撤回原因）。
+- `.Edit(message_id: str, text: str, content_type: str = "text")`：编辑已发送消息（Matrix `m.replace` 事件替换，`content_type` 支持 `text`/`notice`/`emote`）。
 - `.Raw_ob12(message: List[Dict], **kwargs)`：发送 OneBot12 格式消息。
 
 ### 链式修饰方法（可组合使用）
@@ -299,7 +311,8 @@ await matrix.Send.To("group", room_id).Raw_ob12(ob12_msg)
 {
   "type": "notice",
   "detail_type": "matrix_redaction",
-  "matrix_redacted_event_id": "$deleted_msg_id"
+  "matrix_redacted_event_id": "$deleted_msg_id",
+  "matrix_redaction_reason": "spam"
 }
 
 # 消息编辑

@@ -152,6 +152,11 @@ class NioSession:
             room_encrypted = bool(room and getattr(room, "encrypted", False))
             events: List[dict] = []
             for event in room_info.timeline.events:
+                if isinstance(event, BadEvent) and self._is_v11_redaction(event):
+                    # nio 对 m.room.redaction 的校验沿用房间版本 1-10 的顶层 redacts；
+                    # 房间版本 11+ 的 redacts 位于 content.redacts，原样透传给转换器
+                    events.append(self._event_to_dict(event, room_id, room_encrypted))
+                    continue
                 if isinstance(event, (MegolmEvent, BadEvent, UnknownBadEvent)):
                     # MegolmEvent = 解密失败（nio 保留原样）；BadEvent = 格式非法
                     skip_count += 1
@@ -184,6 +189,15 @@ class NioSession:
             "next_batch": resp.next_batch,
             "rooms": {"join": join_rooms, "invite": invite_rooms},
         }
+
+    @staticmethod
+    def _is_v11_redaction(event) -> bool:
+        """BadEvent 是否为房间版本 11+ 的 m.room.redaction（redacts 位于 content.redacts）"""
+        source = getattr(event, "source", None)
+        if not isinstance(source, dict) or source.get("type") != "m.room.redaction":
+            return False
+        content = source.get("content")
+        return isinstance(content, dict) and bool(content.get("redacts"))
 
     @staticmethod
     def _event_to_dict(event, room_id: str, room_encrypted: bool = False) -> dict:

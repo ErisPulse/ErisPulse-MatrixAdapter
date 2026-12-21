@@ -8,9 +8,9 @@ MatrixAdapter は [Matrix プロトコル](https://spec.matrix.org/) 上に構�
 
 ## ドキュメント情報
 
-- 対応モジュールバージョン: 4.6.4
+- 対応モジュールバージョン: 4.7.0
 - メンテナー: ErisPulse
-- 最終更新: 2026-12-11
+- 最終更新: 2026-12-21
 
 ## 基本情報
 
@@ -91,6 +91,16 @@ trust_all_devices = true        # 未検証デバイスを自動信頼（デフ�
 
 詳細は下文の[エンドツーエンド暗号化（E2EE）](#エンドツーエンド暗号化e2ee)節と[アダプター README](https://github.com/ErisPulse/ErisPulse-MatrixAdapter)を参照。
 
+## 撤回 / 編集（4.7.0）
+
+撤回と編集は [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/) の redaction と event replacements 規範に厳密に従って実装されています：
+
+- **撤回の送信**：`Send.Recall(message_id, reason="")` / `Api.delete_message(message_id, reason="")` は `PUT /_matrix/client/v3/rooms/{roomId}/redact/{eventId}/{txnId}` を呼び出し、リクエストボディに `reason` を任意で含められます（`m.room.redaction` イベント経由でルームメンバーに公開）。bot 自身が送信したメッセージと受信イベントの両方を `event_id → room_id` として登録し、`Send.Edit` / `Send.Recall` は `To()` で指定されたルームを優先し、解決できない場合は登録表にフォールバックします
+- **編集の送信**：`Send.Edit(message_id, text, content_type="text")` は `m.room.message` 置換イベントを送信します：`m.relates_to.rel_type = m.replace` と完全な新内容の `m.new_content`、トップレベルは `* ` 接頭辞のフォールバックボディ；`content_type` は `text` / `notice` / `emote` に対応；暗号化ルームでは nio 経由で暗号化送信され、`m.relates_to` は平文層に置かれます
+- **撤回の受信**：`m.room.redaction` はルームバージョン 1-10（トップレベル `redacts`）と 11+（`content.redacts`）の両方に対応；`content.reason` は `matrix_redaction_reason` として出力；nio パスでルームバージョン 11+ の撤回イベントが破棄されなくなりました
+- **撤回済み原イベントの受信**：`unsigned.redacted_because` を持つ原イベントは `matrix_redaction` 通知に変換されます（`user_id` は撤回者）
+- **編集の受信**：`m.relates_to.rel_type == m.replace` かつ `m.new_content` を持つイベントのみ `matrix_edit` として識別；`message` / `alt_message` / `mention` セグメントは `m.new_content` から取得し、`* ` 接頭辞のフォールバック本文は出力しません
+
 ## 標準化アラインメント
 
 本節はアダプターが ErisPulse 標準化規範に整合する動作を説明します。規範詳細は SDK ドキュメント《API レスポンス規範》（`docs/zh-CN/standards/api-response.md`）と《送信メソッド規範》（`docs/zh-CN/standards/send-method-spec.md`）を参照。
@@ -103,14 +113,14 @@ trust_all_devices = true        # 未検証デバイスを自動信頼（デフ�
 
 - **メディアアップロード/ダウンロード失敗とリクエストタイムアウトは 33001 に統一**（ネットワークエラー）
 - **プラットフォーム API 失敗は 34100 に統一**（プラットフォームエラー）、Matrix errcode は `message` と `matrix_raw` フィールドに保持
-- **撤回コンテキスト欠落 10003**：`delete_message` はメッセージ帰属コンテキストが見つからないとパラメータエラーを返す
+- **撤回/編集コンテキスト欠落 10003**：`delete_message` / `Send.Recall` / `Send.Edit` はメッセージ帰属コンテキストが見つからないとパラメータエラーを返す
 
 | retcode | 説明 |
 |---------|------|
 | 0 | 成功 |
 | 10002 | 非対応アクション（例 get_friend_list、Matrix に友達概念なし；分割転送アクション未実装；`get_file` は `mxc://` リソース識別子のみ受付） |
 | 10004 | 非対応の取得方式（mxc リソースに `get_file` で `url` / `path` を要求；mxc は HTTP アドレスではない） |
-| 10003 | 送信ターゲット無効（Matrix ルームに解決できない）、撤回コンテキスト欠落 |
+| 10003 | 送信ターゲット無効（Matrix ルームに解決できない）、撤回/編集コンテキスト欠落 |
 | 33001 | ネットワークエラー（メディアアップロード/ダウンロード失敗、リクエストタイムアウト） |
 | 34100 | プラットフォーム API 失敗（Matrix errcode は message と matrix_raw に保持） |
 
@@ -128,7 +138,7 @@ matrix = sdk.adapter.get("matrix")
 result = await matrix.Api.get_self_info()            # /account/whoami
 result = await matrix.Api.get_group_info(room_id)    # m.room.name
 result = await matrix.Api.get_group_list()           # /joined_rooms（各項目に group_name を含む）
-await matrix.Api.delete_message(event_id)            # redact（登録表が room_id を補完）
+await matrix.Api.delete_message(event_id, reason="任意の理由")  # redact（登録表が room_id を補完）
 ```
 
 `upload_file` は `/media/v3/upload` 経由でコンテンツリポジトリにアップロードし、`mxc://` content_uri を `file_id` として返す；
@@ -165,6 +175,8 @@ await matrix.Send.To("group", room_id).Text("Hello World!")
 - `.Notice(text: str)`：通知メッセージ送信（Matrix の m.notice タイプ）。
 - `.Html(html: str, fallback: str = "")`：HTML 形式メッセージ送信、リッチテキスト内容対応（`HTML` は規範綴りエイリアス）。
 - `.MergeForward(nodes, title="チャット履歴まとめ")`：まとめ転送メッセージ送信（formatted_body blockquote 引用ブロック形態；ホワイトリストが details/インラインスタイルを剥離）。
+- `.Recall(message_id: str, reason: str = "")`：メッセージ撤回（Matrix redact、撤回理由を任意で指定可能）。
+- `.Edit(message_id: str, text: str, content_type: str = "text")`：送信済みメッセージ編集（Matrix `m.replace` イベント置換、`content_type` は `text`/`notice`/`emote` に対応）。
 - `.Raw_ob12(message: List[Dict], **kwargs)`：OneBot12 形式メッセージ送信。
 
 ### チェーン修飾メソッド（組み合わせ可能）
@@ -299,7 +311,8 @@ await matrix.Send.To("group", room_id).Raw_ob12(ob12_msg)
 {
   "type": "notice",
   "detail_type": "matrix_redaction",
-  "matrix_redacted_event_id": "$deleted_msg_id"
+  "matrix_redacted_event_id": "$deleted_msg_id",
+  "matrix_redaction_reason": "spam"
 }
 
 # メッセージ編集

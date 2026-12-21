@@ -8,9 +8,9 @@ MatrixAdapter is built on the [Matrix protocol](https://spec.matrix.org/), integ
 
 ## Document Info
 
-- Module version: 4.6.4
+- Module version: 4.7.0
 - Maintainer: ErisPulse
-- Last updated: 2026-12-11
+- Last updated: 2026-12-21
 
 ## Overview
 
@@ -91,6 +91,16 @@ trust_all_devices = true        # Auto-trust unverified devices (default; false 
 
 See the [End-to-End Encryption (E2EE)](#end-to-end-encryption-e2ee) section below and the [adapter README](https://github.com/ErisPulse/ErisPulse-MatrixAdapter) for details.
 
+## Recall / edit (4.7.0)
+
+Recall and edits are implemented strictly according to the redaction and event replacements specifications of the [Matrix Client-Server API](https://spec.matrix.org/latest/client-server-api/):
+
+- **Sending recalls**: `Send.Recall(message_id, reason="")` / `Api.delete_message(message_id, reason="")` calls `PUT /_matrix/client/v3/rooms/{roomId}/redact/{eventId}/{txnId}`; the request body may carry `reason` (visible to room members via the `m.room.redaction` event). Messages sent by the bot itself and received events are both registered as `event_id → room_id`; `Send.Edit` / `Send.Recall` prefer the room given by `To()` and fall back to the registry when it cannot be resolved
+- **Sending edits**: `Send.Edit(message_id, text, content_type="text")` sends an `m.room.message` replacement event: `m.relates_to.rel_type = m.replace` with the complete new content in `m.new_content`, and a `* `-prefixed fallback body at the top level; `content_type` supports `text` / `notice` / `emote`; in encrypted rooms it is sent encrypted via nio with `m.relates_to` in the cleartext layer
+- **Receiving recalls**: `m.room.redaction` supports room versions 1-10 (top-level `redacts`) and 11+ (`content.redacts`); `content.reason` is exposed as `matrix_redaction_reason`; room version 11+ redaction events are no longer dropped on the nio path
+- **Receiving already-redacted events**: original events carrying `unsigned.redacted_because` are converted to `matrix_redaction` notices (`user_id` is the redactor)
+- **Receiving edits**: only events with `m.relates_to.rel_type == m.replace` and `m.new_content` are marked `matrix_edit`; `message` / `alt_message` / `mention` segments come from `m.new_content`, not from the `* `-prefixed fallback body
+
 ## Standardization alignment
 
 This section describes how the adapter aligns with the ErisPulse standardization specifications. See the SDK documents API Response Specification (`docs/zh-CN/standards/api-response.md`) and Send Method Specification (`docs/zh-CN/standards/send-method-spec.md`) for details.
@@ -103,14 +113,14 @@ This section describes how the adapter aligns with the ErisPulse standardization
 
 - **Media upload/download failures and request timeouts unified to 33001** (network error)
 - **Platform API failures unified to 34100** (platform error); the Matrix errcode is kept in the `message` and `matrix_raw` fields
-- **Missing recall context 10003**: `delete_message` returns a parameter error when the message ownership context is not found
+- **Missing recall/edit context 10003**: `delete_message` / `Send.Recall` / `Send.Edit` return a parameter error when the message ownership context is not found
 
 | retcode | Description |
 |---------|------|
 | 0 | Success |
 | 10002 | Unsupported action (e.g. get_friend_list, Matrix has no friend concept; fragmented transfer actions unimplemented; `get_file` accepts only `mxc://` resource identifiers) |
 | 10004 | Unsupported retrieval method (`get_file` requesting `url` / `path` for an mxc resource; mxc is not an HTTP address) |
-| 10003 | Invalid send target (cannot resolve to a Matrix room), missing recall context |
+| 10003 | Invalid send target (cannot resolve to a Matrix room), missing recall/edit context |
 | 33001 | Network error (media upload/download failure, request timeout) |
 | 34100 | Platform API failure (Matrix errcode kept in message and matrix_raw) |
 
@@ -128,7 +138,7 @@ matrix = sdk.adapter.get("matrix")
 result = await matrix.Api.get_self_info()            # /account/whoami
 result = await matrix.Api.get_group_info(room_id)    # m.room.name
 result = await matrix.Api.get_group_list()           # /joined_rooms (each item includes group_name)
-await matrix.Api.delete_message(event_id)            # redact (registry completes room_id)
+await matrix.Api.delete_message(event_id, reason="optional reason")  # redact (registry completes room_id)
 ```
 
 `upload_file` uploads to the content repository via `/media/v3/upload`, returning the `mxc://` content_uri as `file_id`;
@@ -165,6 +175,8 @@ Supported sending types include:
 - `.Notice(text: str)`: send a notice message (Matrix's m.notice type).
 - `.Html(html: str, fallback: str = "")`: send an HTML-format message with rich-text content (`HTML` is the canonical-spelling alias).
 - `.MergeForward(nodes, title="Merged chat history")`: send a merge-forward message (formatted_body blockquote form; the whitelist strips details/inline styles).
+- `.Recall(message_id: str, reason: str = "")`: recall a message (Matrix redact, optional recall reason).
+- `.Edit(message_id: str, text: str, content_type: str = "text")`: edit a sent message (Matrix `m.replace` event replacement; `content_type` supports `text`/`notice`/`emote`).
 - `.Raw_ob12(message: List[Dict], **kwargs)`: send an OneBot12-format message.
 
 ### Chain modifier methods (composable)
@@ -299,7 +311,8 @@ Check `platform=="matrix"` before using these platform features
 {
   "type": "notice",
   "detail_type": "matrix_redaction",
-  "matrix_redacted_event_id": "$deleted_msg_id"
+  "matrix_redacted_event_id": "$deleted_msg_id",
+  "matrix_redaction_reason": "spam"
 }
 
 # Message edit

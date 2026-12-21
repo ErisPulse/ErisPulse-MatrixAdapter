@@ -33,7 +33,10 @@ class MatrixConverter(BaseConverter):
             event_time = int(time.time())
 
         sender = raw_event.get("sender", "")
-        if sender == self.bot_user_id:
+        unsigned = raw_event.get("unsigned")
+        redacted_because = unsigned.get("redacted_because") if isinstance(unsigned, dict) else None
+        # 已被撤回的原事件即使由 bot 发出也需要上报（撤回人可能是其他成员）
+        if sender == self.bot_user_id and not isinstance(redacted_because, dict):
             return None
 
         # 基础事件结构（BaseConverter 骨架 + Matrix 语义覆盖）
@@ -48,6 +51,9 @@ class MatrixConverter(BaseConverter):
             base_event["detail_type"] = "private"
         else:
             base_event["detail_type"] = "group"
+
+        if isinstance(redacted_because, dict):
+            return self._handle_redacted_event(raw_event, base_event, room_id, is_dm)
 
         handler = getattr(self, f"_handle_{event_type.replace('.', '_')}", None)
         if handler:
@@ -65,11 +71,26 @@ class MatrixConverter(BaseConverter):
         base_event["user_nickname"] = raw_event.get("sender", "")
 
         content = raw_event.get("content", {})
+        if not isinstance(content, dict):
+            content = {}
 
-        message_segments = self._parse_message_content(content, raw_event)
+        relates_to = content.get("m.relates_to")
+        if not isinstance(relates_to, dict):
+            relates_to = {}
+        rel_type = relates_to.get("rel_type", "")
+
+        # 事件替换（编辑）：m.relates_to.rel_type == m.replace 且携带 m.new_content；
+        # 生效内容以 m.new_content 为准，顶层 content 仅为回退表示（body 带 "* " 前缀）
+        new_content = content.get("m.new_content")
+        is_replace = rel_type == "m.replace" and isinstance(new_content, dict)
+        effective_content = new_content if is_replace else content
+
+        message_segments = self._parse_message_content(effective_content, raw_event)
 
         # m.mentions（Matrix v1.11+ 规范）→ 标准 mention 段；@room 记为 user_id="all"
-        mentions = content.get("m.mentions") or {}
+        mentions = effective_content.get("m.mentions")
+        if not isinstance(mentions, dict):
+            mentions = {}
         mentioned_ids = list(mentions.get("user_ids") or [])
         if mentions.get("room"):
             mentioned_ids.append("all")
@@ -89,19 +110,15 @@ class MatrixConverter(BaseConverter):
             else:
                 base_event["group_id"] = room_id
 
-        relates_to = content.get("m.relates_to", {})
-        if relates_to:
-            rel_type = relates_to.get("rel_type", "")
-            if rel_type == "m.in_reply_to":
-                reply_event_id = relates_to.get("event_id", "")
-                if reply_event_id:
-                    reply_seg = {"type": "reply", "data": {"message_id": reply_event_id}}
-                    base_event["message"].insert(0, reply_seg)
-            elif rel_type == "m.thread":
-                base_event["thread_id"] = relates_to.get("event_id", "")
+        if rel_type == "m.in_reply_to":
+            reply_event_id = relates_to.get("event_id", "")
+            if reply_event_id:
+                reply_seg = {"type": "reply", "data": {"message_id": reply_event_id}}
+                base_event["message"].insert(0, reply_seg)
+        elif rel_type == "m.thread":
+            base_event["thread_id"] = relates_to.get("event_id", "")
 
-        new_content = content.get("m.new_content")
-        if new_content:
+        if is_replace:
             base_event["matrix_edit"] = True
             base_event["matrix_original_event_id"] = relates_to.get("event_id", "")
 
@@ -159,6 +176,24 @@ class MatrixConverter(BaseConverter):
 
         return base_event
 
+    def _handle_redacted_event(self, raw_event: Dict, base_event: Dict, room_id: str, is_dm: bool) -> Dict:
+        # 已被撤回的原事件：服务端仅保留脱敏字段，并在 unsigned.redacted_because 附带撤回事件
+        because = raw_event["unsigned"]["redacted_because"]
+        because_content = because.get("content")
+        if not isinstance(because_content, dict):
+            because_content = {}
+
+        base_event["type"] = "notice"
+        base_event["detail_type"] = "matrix_redaction"
+        base_event["user_id"] = because.get("sender") or raw_event.get("sender", "")
+        base_event["matrix_room_id"] = room_id
+        if not is_dm:
+            base_event["group_id"] = room_id
+        base_event["matrix_redacted_event_id"] = str(raw_event.get("event_id", ""))
+        base_event["matrix_redaction_reason"] = str(because_content.get("reason", "") or "")
+
+        return base_event
+
     def _handle_m_room_redaction(self, raw_event: Dict, base_event: Dict, room_id: str, is_dm: bool) -> Dict:
         base_event["type"] = "notice"
         base_event["detail_type"] = "matrix_redaction"
@@ -167,8 +202,13 @@ class MatrixConverter(BaseConverter):
         if not is_dm:
             base_event["group_id"] = room_id
 
-        redacts = raw_event.get("redacts", "")
+        content = raw_event.get("content", {})
+        if not isinstance(content, dict):
+            content = {}
+        # redacts：房间版本 1-10 位于事件顶层，房间版本 11+ 移入 content.redacts
+        redacts = raw_event.get("redacts", "") or content.get("redacts", "")
         base_event["matrix_redacted_event_id"] = redacts
+        base_event["matrix_redaction_reason"] = str(content.get("reason", "") or "")
 
         return base_event
 
